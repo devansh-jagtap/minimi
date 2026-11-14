@@ -305,8 +305,12 @@ export async function POST(request: Request) {
     let modelCallCount = 0;
     let searchCallCount = 0;
     let completedAnswer: string | undefined;
+    const responseAbort = new AbortController();
+    const abortFromRequest = () => responseAbort.abort(request.signal.reason);
+    if (request.signal.aborted) abortFromRequest();
+    else request.signal.addEventListener("abort", abortFromRequest, { once: true });
     const result = runResearchAgent(messages, {
-      abortSignal: request.signal,
+      abortSignal: responseAbort.signal,
       onSearchResults: (hits) => searchHits.push(...hits),
       onSearchCall: (count) => { searchCallCount += count; },
       onModelStep: () => { modelCallCount += 1; },
@@ -369,11 +373,21 @@ export async function POST(request: Request) {
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
           const encoder = new TextEncoder();
-          const write = (data: Record<string, unknown>) => controller.enqueue(encoder.encode(event(data)));
+          let cancelled = false;
+          const write = (data: Record<string, unknown>) => {
+            if (cancelled) return;
+            try {
+              controller.enqueue(encoder.encode(event(data)));
+            } catch {
+              cancelled = true;
+              responseAbort.abort();
+            }
+          };
           let streamedText = "";
           void (async () => {
             try {
               for await (const part of result.fullStream) {
+                if (cancelled) break;
                 if (part.type === "tool-call" && part.toolName === "webSearch") {
                   const input = part.input as { queries?: unknown };
                   write({ type: "search-start", queries: Array.isArray(input?.queries) ? input.queries : [] });
@@ -395,14 +409,21 @@ export async function POST(request: Request) {
                 const citationTail = completedAnswer.slice(streamedText.length);
                 if (citationTail) write({ type: "delta", text: citationTail });
               }
-              write({ type: "done" });
-              controller.close();
+              if (!cancelled) {
+                write({ type: "done" });
+                if (!cancelled) controller.close();
+              }
             } catch (error) {
-              console.error("[Minimi] Event stream failed:", error);
-              write({ type: "error", message: "The response stream ended unexpectedly." });
-              controller.close();
+              if (!cancelled) {
+                console.error("[Minimi] Event stream failed:", error);
+                write({ type: "error", message: "The response stream ended unexpectedly." });
+                if (!cancelled) controller.close();
+              }
             }
           })();
+        },
+        cancel(reason) {
+          responseAbort.abort(reason);
         },
       });
 

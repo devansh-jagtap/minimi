@@ -128,6 +128,35 @@ describe("chat API historical recall end to end", () => {
     expect(options.historicalContext).toContain("CockroachDB pricing");
   });
 
+  it("does not write to the event stream after the client cancels it", async () => {
+    let modelSignal: AbortSignal | undefined;
+    agentState.run.mockImplementationOnce((_rawMessages: unknown, rawOptions: unknown) => {
+      const options = rawOptions as { onFinish: (text: string, finishReason: "stop") => Promise<void>; abortSignal: AbortSignal };
+      modelSignal = options.abortSignal;
+      void options.onFinish("Partial answer", "stop");
+      const fullStream = (async function* () {
+        yield { type: "text-delta", text: "Partial answer" };
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        yield { type: "finish", finishReason: "stop" };
+      })();
+      return { fullStream };
+    });
+    const streamError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const response = await post(new Request("http://localhost/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: "Summarize the PostgreSQL research", streamMode: "events" }),
+      }));
+      await response.body?.cancel();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(modelSignal?.aborted).toBe(true);
+      expect(streamError).not.toHaveBeenCalled();
+    } finally {
+      streamError.mockRestore();
+    }
+  });
+
   it("answers a CRM recall without injecting PostgreSQL history", async () => {
     const answer = await recall("What did we previously compare about CRM platforms?");
     expect(answer.text).toContain("HubSpot");
