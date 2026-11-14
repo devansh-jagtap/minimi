@@ -138,6 +138,7 @@ export async function POST(request: Request) {
     const historicalComparisonRequested = isHistoricalComparisonQuestion(body.message);
     let recallRows: Awaited<ReturnType<typeof searchUserMessages>> = [];
     let conversationHistoryContext: string | undefined;
+    let matchingRecallTurnCount = 0;
     if (recallRequested || historicalComparisonRequested) {
       const dateWindow = requestedDate ? dateWindowUtc(requestedDate, timeZone) : {};
       const queryTopic = historyRecallTopic(body.message);
@@ -153,15 +154,7 @@ export async function POST(request: Request) {
         content: String(row.content),
         created_at: String(row.created_at),
       })), historyRecallTopic(body.message));
-      if (!turns.length && recallRequested) {
-        const noHistoryAnswer = `I couldn't find a saved discussion${requestedDate ? ` dated ${formatCalendarDate(requestedDate)}` : " matching that topic"} in this local Minimi database.`;
-        await saveMessage(conversationId, "user", body.message, userId);
-        await saveMessage(conversationId, "assistant", noHistoryAnswer, userId);
-        const responseBody = body.streamMode === "events"
-          ? `${event({ type: "delta", text: noHistoryAnswer })}${event({ type: "done" })}`
-          : noHistoryAnswer;
-        return new Response(responseBody, { headers: { "Content-Type": body.streamMode === "events" ? "application/x-ndjson; charset=utf-8" : "text/plain; charset=utf-8", "X-Conversation-Id": conversationId, "Cache-Control": "no-cache, no-transform" } });
-      }
+      matchingRecallTurnCount = turns.length;
 
       // Keep prior turns private and concise. For a change question this is
       // historical baseline context; the normal agent still performs fresh
@@ -175,7 +168,7 @@ export async function POST(request: Request) {
               return localDate ? formatCalendarDate(localDate) : turn.createdAt;
             })(),
           })))}`
-        : "A. RELEVANT HISTORICAL CONVERSATION SUMMARIES\nNo matching saved conversation was found for the named topic. Do not invent historical values or recommendations; current research may still answer what is true now, and historical comparison statuses must be Unable to verify when there is no saved baseline.";
+        : `A. RELEVANT HISTORICAL CONVERSATION SUMMARIES\nNo matching message turn was found for the named topic${requestedDate ? ` on ${formatCalendarDate(requestedDate)}` : ""}. Check the separately retrieved, user-owned structured research and memory sections before concluding that no saved information exists. Do not invent historical values or recommendations.`;
     }
 
     // Save current user input only after the global history lookup above.
@@ -203,7 +196,9 @@ export async function POST(request: Request) {
         try {
           const [priorResearch, priorMemories] = await Promise.all([
             findRelevantResearch(userId, body.message, body.message, true, timeZone),
-            recallRequested || historicalComparisonRequested ? Promise.resolve([]) : findRelevantMemoryItems(userId, body.message, 4),
+            historicalComparisonRequested || (recallRequested && matchingRecallTurnCount > 0)
+              ? Promise.resolve([])
+              : findRelevantMemoryItems(userId, body.message, 4),
           ]);
           if (historicalComparisonRequested) {
             historicalEntities = [...new Set(priorResearch.flatMap((research) => research.observations.map((observation) => observation.entity)))];
@@ -265,6 +260,16 @@ export async function POST(request: Request) {
       : undefined;
     let historicalContext = [conversationHistoryContext, historicalResult, comparisonPlan?.coverageContext].filter(Boolean).join("\n\n") || undefined;
     const responseRequirements = comparisonPlan?.instructions;
+
+    if (recallRequested && matchingRecallTurnCount === 0 && !historicalResult) {
+      const noHistoryAnswer = `I couldn't find a saved discussion${requestedDate ? ` dated ${formatCalendarDate(requestedDate)}` : " matching that topic"} for this account in Minimi.`;
+      await saveMessage(conversationId, "user", body.message, userId);
+      await saveMessage(conversationId, "assistant", noHistoryAnswer, userId);
+      const responseBody = body.streamMode === "events"
+        ? `${event({ type: "delta", text: noHistoryAnswer })}${event({ type: "done" })}`
+        : noHistoryAnswer;
+      return new Response(responseBody, { headers: { "Content-Type": body.streamMode === "events" ? "application/x-ndjson; charset=utf-8" : "text/plain; charset=utf-8", "X-Conversation-Id": conversationId, "Cache-Control": "no-cache, no-transform" } });
+    }
 
     if (documentQuestion && attachedDocuments.rows.length && !documentContext) {
       const files = attachedDocuments.rows.map((row) => ({

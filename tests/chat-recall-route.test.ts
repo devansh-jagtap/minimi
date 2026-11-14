@@ -49,6 +49,13 @@ beforeAll(async () => {
     { entity: { name: "HubSpot", type: "company" }, source: { url: "https://www.hubspot.com/pricing", title: "HubSpot pricing" }, attribute: "Sales plan", value: "Starter", comparison: { planTier: "Starter" } },
     { entity: { name: "Pipedrive", type: "company" }, source: { url: "https://www.pipedrive.com/pricing", title: "Pipedrive pricing" }, attribute: "Sales plan", value: "Essential", comparison: { planTier: "Essential" } },
   ], "2026-11-04T10:00:00.000Z");
+  const researchOnlySession = await database.saveResearchSession({
+    conversationId: "route-research-only-chat", userId: authState.userId,
+    topic: "CockroachDB serverless PostgreSQL hosting", summary: "CockroachDB was selected for distributed SQL and multi-region resilience.", researchedAt: "2026-11-05T10:00:00.000Z",
+  });
+  await database.saveObservations(researchOnlySession.id, [
+    { entity: { name: "CockroachDB", type: "company" }, source: { url: "https://www.cockroachlabs.com/pricing/", title: "CockroachDB pricing" }, attribute: "Architecture", value: "Distributed SQL database with multi-region resilience" },
+  ], "2026-11-05T10:00:00.000Z");
   agentState.run.mockImplementation((rawMessages: unknown, rawOptions: unknown) => {
     const options = rawOptions as { onFinish: (text: string, finishReason: "stop") => Promise<void> };
     agentState.lastOptions = rawOptions as Record<string, unknown>;
@@ -56,6 +63,8 @@ beforeAll(async () => {
     const userMessage = messages.at(-1)?.content ?? "";
     const generated = /CRM/i.test(userMessage) && /PostgreSQL/i.test(userMessage)
       ? "I remember both threads: PostgreSQL providers Neon, Supabase, and Railway; CRM providers HubSpot, Pipedrive, Zoho CRM, Freshsales, and Salesforce."
+      : /CockroachDB/i.test(userMessage)
+        ? "I remember the CockroachDB research: it was selected for distributed SQL and multi-region resilience."
       : /PlanetScale/i.test(userMessage)
         ? "The saved PlanetScale note is incomplete, and it does not contain a verified connection limit."
       : /CRM/i.test(userMessage)
@@ -106,6 +115,17 @@ describe("chat API historical recall end to end", () => {
     expect(options.historicalContext).toContain("2026-11-03T10:00:00.000Z");
     expect(options.historicalContext).not.toMatch(/HubSpot|Pipedrive|Zoho CRM|Freshsales|Salesforce/);
     expect(answer.text).toContain("[Neon pricing](<https://neon.com/pricing>)");
+  });
+
+  it("uses saved structured research when the conversation transcript is unavailable", async () => {
+    const answer = await recall("What did we previously discuss about CockroachDB serverless PostgreSQL hosting?");
+    expect(answer.status).toBe(200);
+    expect(answer.text).toContain("distributed SQL and multi-region resilience");
+    expect(answer.text).not.toContain("couldn't find a saved discussion");
+    const options = agentState.lastOptions as { historicalContext?: string; webSearchEnabled?: boolean };
+    expect(options.webSearchEnabled).toBe(false);
+    expect(options.historicalContext).toContain("CockroachDB");
+    expect(options.historicalContext).toContain("CockroachDB pricing");
   });
 
   it("answers a CRM recall without injecting PostgreSQL history", async () => {
